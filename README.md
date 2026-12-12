@@ -80,29 +80,63 @@ and eleven cents?" is answerable from the response itself.
 - ✅ Permission tiers (read / local write / execute / external) with a human approval path
 - ✅ Per-request budget and per-step cost accounting — tokens, latency, and dollars in the trace
 - ✅ Session memory in PostgreSQL: multi-turn context, task state, and a deletion path
-- ✅ Eligibility gate: a declarative, versioned policy checked by a Python evaluator and the
-  Z3 SMT solver; ineligible products never reach the answer, and the reply is re-checked
+- ✅ Eligibility gate: when the request carries a customer profile, every gathered product
+  is checked against a declarative, versioned policy by a Python evaluator and the Z3 SMT
+  solver; ineligible products are withheld from the answer prompt, and the reply is
+  re-checked by product-name matching. Two known gaps, both recorded rather than hidden:
+  without a profile — or with an invalid one passed to the agent directly — the gate is
+  skipped (the trace says `verify_skipped`) and recommendations proceed unchecked; and the
+  reply check misses paraphrases and partial names (see Evaluation). Closing the first is
+  roadmap item 1, the second items 2–3.
 - ✅ Policy analysis with Z3: unreachable products (unsat cores), dead and redundant rules,
   counterexamples to an agent's stated reasons, and eligibility diffs between versions
-- ✅ 184 automated tests, including live PostgreSQL/pgvector and a live MCP subprocess
-- ✅ Quantitative evaluation harness over 182 cases, with committed results
+- ✅ 185 automated tests (pytest), including live PostgreSQL/pgvector and a live MCP
+  subprocess, run in random order
+- ✅ Evaluation harness: 182 hand-written cases across six suites, with committed results —
+  a separate measure from the tests: tests assert the code behaves as written, evaluation
+  cases measure how well each layer does its job
 
 ## Roadmap
 
 ### Next: verifiable recommendations, in order
 
-1. ⬜ **Structured claim verification.** The answer step emits typed claims
+Milestone: structured claims with deterministic rendering (items 1–3). Modes come first
+because they decide when verification is mandatory. Nothing after the milestone starts
+until it lands.
+
+1. ⬜ **Explicit recommendation modes.** The gate is skipped today when the profile or policy
+   is missing; whether that is allowed should be a declared mode, not a side effect of
+   `None`:
+   - **informational** — product information only, no personalised eligibility statements
+   - **verified recommendation** — requires a valid profile and a loaded policy; if
+     verification is unavailable for any reason, the agent refuses to recommend
+     (fail closed) instead of answering unchecked
+   - **ungated baseline** — gate explicitly off, for evaluation comparisons only, never
+     reachable from the public API
+
+   Acceptance criteria — trust-boundary tests land with it. Under verified mode, each of
+   these must end in a controlled refusal (a normal response with a refusal reply and a
+   trace step naming the cause), never an unhandled HTTP 500 and never an unchecked answer:
+   - missing customer profile
+   - invalid profile passed to the agent directly
+   - policy missing, or failing to load
+   - solver timeout (`SolverUnknown`) — today uncaught, surfacing as HTTP 500
+   - evaluator / Z3 disagreement (`EngineMismatch`) — today uncaught, surfacing as HTTP
+     500; also logged as an engine defect, since it is a bug, not a policy outcome
+
+   And the ungated baseline mode must be unreachable from `/chat`.
+2. ⬜ **Structured claim verification.** The answer step emits typed claims
    (`product_id`, `intent`: recommend / mention / exclude / compare) instead of free text.
    The model never supplies eligibility or customer facts: facts come from the customer
    profile, eligibility from the policy engine. A claim to recommend an ineligible product
    is refused before any text is written.
-2. ⬜ **Controlled response rendering.** The reply is rendered from verified claims through
+3. ⬜ **Controlled response rendering.** The reply is rendered from verified claims through
    fixed templates, so it can only say what was verified. This replaces the name-matching
    reply check, whose four known limits are kept in the verification eval as the baseline
    to beat. Claims that need a person reuse the existing human approval path.
-3. ⬜ **Live-model comparative evaluation.** Same synthetic profiles, policy version, and
+4. ⬜ **Live-model comparative evaluation.** Same synthetic profiles, policy version, and
    cases across three configurations, repeated runs:
-   - A — the agent with the gate off (`policy=None`), run separately: in B the prompt is
+   - A — the ungated baseline mode, run separately: in B the prompt is
      already filtered, so B cannot measure what the model does unchecked
    - B — the current eligibility gate
    - C — structured claims with controlled rendering
@@ -110,10 +144,10 @@ and eleven cents?" is answerable from the response itself.
    Metrics: violation rate before and after the gate, recall on unsafe recommendations,
    false-block rate, decision consistency across runs, p95 latency, cost per request.
    Results are reported as agreement with hand-labelled cases, not as compliance.
-4. ⬜ **Linear arithmetic in the rule language.** Rules today compare one attribute with a
+5. ⬜ **Linear arithmetic in the rule language.** Rules today compare one attribute with a
    constant. Ratio and sum constraints between attributes (`a / b >= 0.045`, written
    linearly as `a >= 0.045 * b`) need expressions in the parser, evaluator, and Z3 compiler.
-5. ⬜ **First regulatory policy pack** (capital-ratio style rules). Deferred until (4): the
+6. ⬜ **First regulatory policy pack** (capital-ratio style rules). Deferred until (5): the
    current rule language cannot express them.
 
 ### Platform
@@ -286,7 +320,7 @@ LLM_PROVIDER=fake uvicorn aegis.main:app --reload
 pytest
 ```
 
-138 tests, no Docker required: `pgserver` provides embedded PostgreSQL with pgvector, and the
+185 tests, no Docker required: `pgserver` provides embedded PostgreSQL with pgvector, and the
 MCP tests spawn the real catalog server as a subprocess. Each loop stop condition, each
 permission level, and the approval path have their own tests — the ways a run *ends* are
 where the harness either works or does not.
@@ -367,7 +401,7 @@ aegis/
 │   └── memory/              # Session turns and task state (PostgreSQL)
 ├── data/                    # FAQ knowledge base + product catalog
 ├── evaluation/              # Harness, 182 cases, committed results
-├── tests/                   # 138 tests
+├── tests/                   # 185 tests
 └── docs/                    # Architecture documentation
 ```
 
