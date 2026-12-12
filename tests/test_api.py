@@ -14,8 +14,8 @@ from aegis.rag.ingest import ingest
 
 
 @pytest.fixture
-async def live_stack(pg_dsn, pg_store):
-    """Point the app at a seeded database, then run it through its lifespan."""
+async def live_stack(pg_dsn, pg_store, clean_sessions):
+    """Point the app at a seeded database with empty memory, then run it through its lifespan."""
     await ingest(pg_store, LexicalEmbedder())
     original = settings.database_url
     settings.database_url = pg_dsn
