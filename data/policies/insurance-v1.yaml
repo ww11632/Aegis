@@ -1,0 +1,122 @@
+# Synthetic eligibility policy for the demo product catalog (data/product_catalog.json).
+# Every threshold here is invented for illustration. It is not the underwriting policy of
+# any real insurer or bank.
+
+name: aegis-insurance-eligibility
+version: "1.0"
+
+attributes:
+  age:             {type: int, min: 0, max: 120}
+  annual_income:   {type: int, min: 0, max: 100000000, description: "EUR, gross"}
+  claims_last_3y:  {type: int, min: 0, max: 50}
+  risk_score:      {type: int, min: 0, max: 100, description: "higher is riskier"}
+  owns_home:       {type: bool}
+  owns_vehicle:    {type: bool}
+  kyc_verified:    {type: bool}
+  sanctions_hit:   {type: bool}
+  segment:         {type: enum, values: [retail, premium, private]}
+  residency:       {type: enum, values: [domestic, eu, non_eu]}
+
+global_rules:
+  - id: adult
+    description: Policyholder must be at least 18.
+    when: {attr: age, op: ">=", value: 18}
+  - id: kyc_complete
+    description: Identity verification must be complete before any offer.
+    when: {attr: kyc_verified, op: "==", value: true}
+  - id: no_sanctions_hit
+    description: No product is offered to a customer with an open sanctions hit.
+    when: {attr: sanctions_hit, op: "==", value: false}
+
+products:
+  prod-001:
+    name: SafeTravel Plus
+    rules:
+      - id: travel_plus_max_age
+        description: Comprehensive medical cover is offered up to age 80.
+        when: {attr: age, op: "<=", value: 80}
+      - id: travel_plus_risk
+        description: Risk score must not exceed 70.
+        when: {attr: risk_score, op: "<=", value: 70}
+
+  prod-002:
+    name: FamilyShield Term 20
+    rules:
+      - id: term_max_entry_age
+        description: A 20-year term must end by age 75, so entry age is at most 55.
+        when: {attr: age, op: "<=", value: 55}
+      - id: term_risk
+        description: Risk score must not exceed 60.
+        when: {attr: risk_score, op: "<=", value: 60}
+      - id: term_income
+        description: Income replacement cover needs a declared income of at least 20,000.
+        when: {attr: annual_income, op: ">=", value: 20000}
+
+  prod-003:
+    name: AutoGuard Premium
+    rules:
+      - id: auto_owns_vehicle
+        description: Customer must own the insured vehicle.
+        when: {attr: owns_vehicle, op: "==", value: true}
+      - id: auto_claims_history
+        description: At most 3 claims in the last 3 years.
+        when: {attr: claims_last_3y, op: "<=", value: 3}
+
+  prod-004:
+    name: HomeSecure Complete
+    rules:
+      - id: home_owns_home
+        description: Customer must own the insured home.
+        when: {attr: owns_home, op: "==", value: true}
+      - id: home_claims_history
+        description: At most 2 claims in the last 3 years.
+        when: {attr: claims_last_3y, op: "<=", value: 2}
+      - id: home_residency
+        description: Offered to EU residents only.
+        when: {attr: residency, op: in, value: [domestic, eu]}
+
+  prod-005:
+    name: HealthFirst Gold
+    rules:
+      - id: health_max_age
+        description: Entry age at most 64.
+        when: {attr: age, op: "<=", value: 64}
+      - id: health_affordability
+        description: Premium of 450/month requires income of at least 60,000.
+        when: {attr: annual_income, op: ">=", value: 60000}
+      - id: health_residency
+        description: Domestic residents only.
+        when: {attr: residency, op: "==", value: domestic}
+
+  prod-006:
+    name: RenterSafe Basic
+    rules:
+      - id: renter_not_owner
+        description: Renters cover is for customers who do not own their home.
+        when: {attr: owns_home, op: "==", value: false}
+
+  prod-007:
+    name: UmbrellaMax
+    rules:
+      - id: umbrella_underlying_policy
+        description: Umbrella cover sits on top of a home or auto policy.
+        when:
+          any:
+            - {attr: owns_home, op: "==", value: true}
+            - {attr: owns_vehicle, op: "==", value: true}
+      - id: umbrella_wealth
+        description: Premium or private segment, or income of at least 150,000.
+        when:
+          any:
+            - {attr: segment, op: in, value: [premium, private]}
+            - {attr: annual_income, op: ">=", value: 150000}
+      - id: umbrella_claims_history
+        description: At most 1 claim in the last 3 years.
+        when: {attr: claims_last_3y, op: "<=", value: 1}
+
+  prod-008:
+    name: SafeTravel Basic
+    rules:
+      - id: travel_basic_max_age
+        description: Basic travel cover is offered up to age 85.
+        when: {attr: age, op: "<=", value: 85}
