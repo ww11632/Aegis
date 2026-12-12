@@ -89,6 +89,35 @@ and eleven cents?" is answerable from the response itself.
 
 ## Roadmap
 
+### Next: verifiable recommendations, in order
+
+1. ⬜ **Structured claim verification.** The answer step emits typed claims
+   (`product_id`, `intent`: recommend / mention / exclude / compare) instead of free text.
+   The model never supplies eligibility or customer facts: facts come from the customer
+   profile, eligibility from the policy engine. A claim to recommend an ineligible product
+   is refused before any text is written.
+2. ⬜ **Controlled response rendering.** The reply is rendered from verified claims through
+   fixed templates, so it can only say what was verified. This replaces the name-matching
+   reply check, whose four known limits are kept in the verification eval as the baseline
+   to beat. Claims that need a person reuse the existing human approval path.
+3. ⬜ **Live-model comparative evaluation.** Same synthetic profiles, policy version, and
+   cases across three configurations, repeated runs:
+   - A — the agent with the gate off (`policy=None`), run separately: in B the prompt is
+     already filtered, so B cannot measure what the model does unchecked
+   - B — the current eligibility gate
+   - C — structured claims with controlled rendering
+
+   Metrics: violation rate before and after the gate, recall on unsafe recommendations,
+   false-block rate, decision consistency across runs, p95 latency, cost per request.
+   Results are reported as agreement with hand-labelled cases, not as compliance.
+4. ⬜ **Linear arithmetic in the rule language.** Rules today compare one attribute with a
+   constant. Ratio and sum constraints between attributes (`a / b >= 0.045`, written
+   linearly as `a >= 0.045 * b`) need expressions in the parser, evaluator, and Z3 compiler.
+5. ⬜ **First regulatory policy pack** (capital-ratio style rules). Deferred until (4): the
+   current rule language cannot express them.
+
+### Platform
+
 - ⬜ A2A inter-agent protocol
 - ⬜ OpenTelemetry / Phoenix observability
 - ⬜ Semantic cache and model routing
