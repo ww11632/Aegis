@@ -5,13 +5,16 @@ lexical, and PostgreSQL comes from `pgserver` (embedded binaries, includes pgvec
 no Docker daemon is needed. Tests that need a database skip when pgserver is missing.
 """
 
+import os
 from pathlib import Path
 
 import pytest
 
 from aegis.config import settings
 
-PGDATA = Path(__file__).parent / ".pgdata"
+# The data directory outlives a test run, so every fixture that touches a table resets it.
+# Point AEGIS_TEST_PGDATA at an empty directory to run the suite against a brand-new cluster.
+PGDATA = Path(os.environ.get("AEGIS_TEST_PGDATA", Path(__file__).parent / ".pgdata"))
 
 
 @pytest.fixture(autouse=True)
@@ -43,4 +46,29 @@ async def pg_store(pg_dsn):
     try:
         yield store
     finally:
+        await store.close()
+
+
+@pytest.fixture
+async def clean_sessions(pg_dsn):
+    """Empty session memory before and after the test.
+
+    Memory is what routing and agents read first, so one test's turns left in the shared
+    database change the next test's routing. Isolation cannot depend on each test
+    remembering to delete its own session.
+    """
+    from aegis.memory.session import STATE_TABLE, TURNS_TABLE, PgSessionStore
+
+    store = await PgSessionStore.connect(dsn=pg_dsn)
+    await store.setup()
+
+    async def truncate():
+        async with store._pool.acquire() as conn:  # noqa: SLF001 — test-only reset
+            await conn.execute(f"TRUNCATE {TURNS_TABLE}, {STATE_TABLE}")
+
+    await truncate()
+    try:
+        yield
+    finally:
+        await truncate()
         await store.close()

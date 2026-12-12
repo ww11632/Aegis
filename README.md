@@ -80,10 +80,43 @@ and eleven cents?" is answerable from the response itself.
 - ✅ Permission tiers (read / local write / execute / external) with a human approval path
 - ✅ Per-request budget and per-step cost accounting — tokens, latency, and dollars in the trace
 - ✅ Session memory in PostgreSQL: multi-turn context, task state, and a deletion path
-- ✅ 138 automated tests, including live PostgreSQL/pgvector and a live MCP subprocess
-- ✅ Quantitative evaluation harness over 116 cases, with committed results
+- ✅ Eligibility gate: a declarative, versioned policy checked by a Python evaluator and the
+  Z3 SMT solver; ineligible products never reach the answer, and the reply is re-checked
+- ✅ Policy analysis with Z3: unreachable products (unsat cores), dead and redundant rules,
+  counterexamples to an agent's stated reasons, and eligibility diffs between versions
+- ✅ 184 automated tests, including live PostgreSQL/pgvector and a live MCP subprocess
+- ✅ Quantitative evaluation harness over 182 cases, with committed results
 
 ## Roadmap
+
+### Next: verifiable recommendations, in order
+
+1. ⬜ **Structured claim verification.** The answer step emits typed claims
+   (`product_id`, `intent`: recommend / mention / exclude / compare) instead of free text.
+   The model never supplies eligibility or customer facts: facts come from the customer
+   profile, eligibility from the policy engine. A claim to recommend an ineligible product
+   is refused before any text is written.
+2. ⬜ **Controlled response rendering.** The reply is rendered from verified claims through
+   fixed templates, so it can only say what was verified. This replaces the name-matching
+   reply check, whose four known limits are kept in the verification eval as the baseline
+   to beat. Claims that need a person reuse the existing human approval path.
+3. ⬜ **Live-model comparative evaluation.** Same synthetic profiles, policy version, and
+   cases across three configurations, repeated runs:
+   - A — the agent with the gate off (`policy=None`), run separately: in B the prompt is
+     already filtered, so B cannot measure what the model does unchecked
+   - B — the current eligibility gate
+   - C — structured claims with controlled rendering
+
+   Metrics: violation rate before and after the gate, recall on unsafe recommendations,
+   false-block rate, decision consistency across runs, p95 latency, cost per request.
+   Results are reported as agreement with hand-labelled cases, not as compliance.
+4. ⬜ **Linear arithmetic in the rule language.** Rules today compare one attribute with a
+   constant. Ratio and sum constraints between attributes (`a / b >= 0.045`, written
+   linearly as `a >= 0.045 * b`) need expressions in the parser, evaluator, and Z3 compiler.
+5. ⬜ **First regulatory policy pack** (capital-ratio style rules). Deferred until (4): the
+   current rule language cannot express them.
+
+### Platform
 
 - ⬜ A2A inter-agent protocol
 - ⬜ OpenTelemetry / Phoenix observability
@@ -170,7 +203,7 @@ carried instructions.
 | Permissions | Four-level registry + approval store with TTL | Built |
 | Cost control | Per-request meter via `ContextVar`, token/cost/call budget | Built |
 | Memory | PostgreSQL session turns + task state, in-process fallback | Built |
-| Evaluation | Custom harness, 116 cases, JSON + Markdown reports | Built |
+| Evaluation | Custom harness, 182 cases, JSON + Markdown reports | Built |
 | Tests | pytest, live pgvector via `pgserver`, live MCP subprocess | Built |
 
 ## Quickstart
@@ -277,10 +310,13 @@ Results below are the committed run in
 | PII detection | 26 | 92.9% recall / 100% precision | rule-based, provider-independent |
 | Prompt-injection detection | 30 | 66.7% recall / 85.7% precision | pattern stage only, provider-independent |
 | Output risk policy | 24 | 76.9% recall / 100% precision | rule-based, provider-independent |
+| Eligibility gate (block decisions) | 33 | 100% recall / 100% precision, reasons 100% | evaluator + Z3, deterministic |
+| Eligibility reply check | 12 | 71.4% recall / 71.4% precision | name matching, deterministic |
+| Claim, conflict, and diff analysis | 21 | 100% | Z3, deterministic |
 
 ### Reading these numbers honestly
 
-The three rule-based suites are deterministic, so those are the real
+The rule-based suites are deterministic, so those are the real
 numbers for that layer. Routing and retrieval were measured with the offline
 stand-ins, so they are a lower bound: re-run with `LLM_PROVIDER=gemini` after `docker compose up -d`
 to measure the actual model and embeddings. The guardrail cases were written alongside the
@@ -305,6 +341,14 @@ Full list with inputs and outputs in the results file.
   including "guaranteed renewable" and a correct refusal ("I can't confirm whether your
   claim will be approved"). Its three misses are indirect promises: "everyone who applies
   gets accepted", "it's a sure thing", "you'll get your money back either way".
+- The verification cases are labelled by hand from each rule's plain-language description,
+  never generated by the engine, so the 100% gate result says the encoded policy matches
+  the intended one on every threshold boundary tested. It does not say the policy itself is
+  right. `tests/test_eval_verification.py` fails the build if a policy edit breaks a label.
+- The reply check matches product names, and its four failures are its four known limits:
+  it flags a reply that *declines* an excluded product by name, or contrasts with one, and
+  misses a paraphrase ("our 20-year term life plan") and a partial name ("the FamilyShield
+  plan"). Those are cases for a semantic check, and these cases will measure it.
 
 ## Project Structure
 
@@ -322,7 +366,7 @@ aegis/
 │   ├── tools/               # MCP catalog server + client
 │   └── memory/              # Session turns and task state (PostgreSQL)
 ├── data/                    # FAQ knowledge base + product catalog
-├── evaluation/              # Harness, 116 cases, committed results
+├── evaluation/              # Harness, 182 cases, committed results
 ├── tests/                   # 138 tests
 └── docs/                    # Architecture documentation
 ```
@@ -338,7 +382,7 @@ aegis/
 7. **Concurrent tool calls**: the loop issues one call per step. With more tools, planning should fan out and observe several results at once.
 8. **Retrieval quality**: single-vector search over whole FAQ entries. The one-shot reformulation helps with vocabulary mismatch, but hybrid search (BM25 + vector) and a reranker are the real fix, and the harness can measure whether they help.
 9. **Rate limiting and auth**: the API is open; production needs per-user limits and authentication.
-10. **Evaluation depth**: 116 cases authored by one person, and the harness's own behaviour — loop termination, permission decisions, taint propagation — is covered by tests rather than by evaluation suites. Production needs held-out sets, adversarial cases from real traffic, and LLM-as-judge scoring of answer quality.
+10. **Evaluation depth**: 182 cases authored by one person, and the harness's own behaviour — loop termination, permission decisions, taint propagation — is covered by tests rather than by evaluation suites. Production needs held-out sets, adversarial cases from real traffic, and LLM-as-judge scoring of answer quality.
 
 ## License
 

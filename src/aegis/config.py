@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     require_approval_for_external: bool = True
     approval_ttl_seconds: int = 600
 
+    # --- Verification ---
+    # Declarative eligibility policy checked before any recommendation. Empty disables it.
+    eligibility_policy: str = str(REPO_ROOT / "data" / "policies" / "insurance-v1.yaml")
+
     # --- Memory ---
     # Turns of conversation history replayed into routing and agent prompts.
     session_memory_turns: int = 6

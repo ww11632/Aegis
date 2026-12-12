@@ -16,6 +16,11 @@ Four things end the loop, and every one of them is recorded in the trace:
 - **awaiting_approval** — the next step is an external side effect, so it is previewed
   and held instead of executed (see `harness.permissions`).
 
+Between the loop and the answer sits the eligibility gate (see `verify.gate`): when a
+policy and a customer profile are both present, every gathered product is checked against
+the policy, only eligible ones are offered to the answer prompt, and the finished reply is
+checked again for any product the customer cannot have.
+
 Tool output is untrusted input: every result is neutralised and fenced before it goes
 back into the prompt, and a result that carried injected instructions taints the request
 so it can no longer reach anything but a read.
@@ -34,6 +39,8 @@ from aegis.harness.cost import BudgetExceeded, measure
 from aegis.harness.permissions import describe_call
 from aegis.llm import LLMClient, LLMError
 from aegis.tools.mcp_client import MCPToolError, ProductCatalogClient
+from aegis.verify.gate import Screening, names_in_reply, screen_products
+from aegis.verify.policy import Policy, PolicyError
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +95,12 @@ NO_PRODUCTS_REPLY = (
     "Our advisors can help you look at options directly at 1-800-AEGIS."
 )
 
+NONE_ELIGIBLE_REPLY = (
+    "I found products that match what you asked for, but based on the profile on file none "
+    "of them are available to you. An advisor can look at other options with you at "
+    "1-800-AEGIS."
+)
+
 APPROVAL_REPLY = (
     "Before I do that I need your confirmation, because it creates a request in our "
     "advisor queue:\n\n    {preview}\n\nConfirm and I'll send it; otherwise I can keep "
@@ -134,10 +147,17 @@ class RecommendationAgent:
 
     name = "recommendation"
 
-    def __init__(self, llm: LLMClient, catalog: ProductCatalogClient | None = None, limit: int = 3):
+    def __init__(
+        self,
+        llm: LLMClient,
+        catalog: ProductCatalogClient | None = None,
+        limit: int = 3,
+        policy: Policy | None = None,
+    ):
         self._llm = llm
         self._catalog = catalog
         self._limit = limit
+        self._policy = policy
 
     async def run(self, message: str, *, ctx: AgentContext | None = None) -> AgentResult:
         ctx = ctx or AgentContext()
@@ -235,7 +255,22 @@ class RecommendationAgent:
                 stop_reason=stop_reason,
             )
 
-        reply = await self._write_answer(message, observations, products, ctx, trace, stop_reason)
+        screening = self._screen(products, ctx, trace)
+        if screening is not None and products and not screening.eligible:
+            trace.append(
+                TraceStep(
+                    agent=self.name,
+                    action="abstain",
+                    detail="no gathered product passed the eligibility check",
+                )
+            )
+            return AgentResult(reply=NONE_ELIGIBLE_REPLY, trace=trace, stop_reason=stop_reason)
+
+        reply = await self._write_answer(
+            message, observations, products, ctx, trace, stop_reason, screening
+        )
+        if screening is not None and products:
+            reply = self._check_reply(reply, screening, trace)
         return AgentResult(reply=reply, trace=trace, stop_reason=stop_reason)
 
     # --- loop steps ------------------------------------------------------------------
@@ -381,6 +416,65 @@ class RecommendationAgent:
             products=[p for p in found if isinstance(p, dict) and "id" in p],
         )
 
+    def _screen(
+        self, products: list[dict], ctx: AgentContext, trace: list[TraceStep]
+    ) -> Screening | None:
+        """Run the eligibility gate. None means no gate applies to this request."""
+        if self._policy is None or not products:
+            return None
+        if ctx.customer is None:
+            trace.append(
+                TraceStep(
+                    agent=self.name,
+                    action="verify_skipped",
+                    detail=f"no customer profile — eligibility under {self._policy.label} "
+                    "not checked",
+                )
+            )
+            return None
+        try:
+            with measure() as m:
+                screening = screen_products(self._policy, ctx.customer, products)
+        except PolicyError as exc:
+            # The API validates profiles up front, so this is a caller that bypassed it.
+            trace.append(
+                TraceStep(
+                    agent=self.name, action="verify_skipped", detail=f"invalid profile: {exc}"
+                )
+            )
+            return None
+        trace.append(
+            TraceStep(
+                agent=self.name,
+                action="verify_eligibility",
+                detail=screening.summary(),
+                **m.trace_fields(),
+            )
+        )
+        return screening
+
+    def _check_reply(self, reply: str, screening: Screening, trace: list[TraceStep]) -> str:
+        """The prompt said not to recommend excluded products; check that it was obeyed."""
+        named = names_in_reply(reply, screening.excluded)
+        if not named:
+            trace.append(
+                TraceStep(
+                    agent=self.name,
+                    action="verify_reply",
+                    detail="confirmed: reply names no excluded product",
+                )
+            )
+            return reply
+        trace.append(
+            TraceStep(
+                agent=self.name,
+                action="verify_reply",
+                detail=f"refuted: reply named excluded {', '.join(named)} — "
+                "replaced with a reply built from eligible products only",
+            )
+        )
+        return _eligible_only_reply(screening.eligible)
+
     async def _write_answer(
         self,
         message: str,
@@ -389,6 +483,7 @@ class RecommendationAgent:
         ctx: AgentContext,
         trace: list[TraceStep],
         stop_reason: str,
+        screening: Screening | None = None,
     ) -> str:
         """Write the recommendation from what the loop gathered."""
         if not products:
@@ -405,6 +500,8 @@ class RecommendationAgent:
         if ctx.history:
             parts.append(f"Conversation so far:\n{ctx.history_prompt()}")
         parts.append("Tool observations:\n" + "\n\n".join(observations))
+        if screening is not None:
+            parts.append(_eligibility_prompt(screening))
         parts.append(f"Customer message: {message}")
         if stop_reason in {"max_steps", "budget"}:
             parts.append(
@@ -451,6 +548,47 @@ class RecommendationAgent:
             ],
             stop_reason="degraded",
         )
+
+
+def _label(product: dict) -> str:
+    name = product.get("name")
+    return f"{name} ({product['id']})" if name else product["id"]
+
+
+def _eligibility_prompt(screening: Screening) -> str:
+    lines = [
+        f"Eligibility check (deterministic, policy {screening.policy}) for this customer:",
+        "- You may recommend only: " + ", ".join(_label(p) for p in screening.eligible),
+    ]
+    if screening.excluded:
+        lines.append(
+            "- Not available to this customer, do not recommend or name: "
+            + ", ".join(_label(p) for p in screening.excluded)
+        )
+    lines.append(
+        "- Passing this check is not an approval: underwriting still decides. Never say "
+        "the customer is approved or guaranteed cover."
+    )
+    return "\n".join(lines)
+
+
+def _eligible_only_reply(products: list[dict]) -> str:
+    """A deterministic fallback, correct by construction, for when the model strayed."""
+    items = []
+    for p in products:
+        facts = []
+        if p.get("monthly_premium") is not None:
+            facts.append(f"${p['monthly_premium']}/month")
+        if p.get("coverage_limit") is not None:
+            facts.append(f"coverage up to ${p['coverage_limit']:,}")
+        name = p.get("name") or p["id"]
+        items.append(f"{name} ({', '.join(facts)})" if facts else name)
+    return (
+        "Based on your profile, these products from our catalog are open to you: "
+        + "; ".join(items)
+        + ". Eligibility and pricing are still subject to underwriting. An advisor can help "
+        "you compare them at 1-800-AEGIS."
+    )
 
 
 class _Outcome:

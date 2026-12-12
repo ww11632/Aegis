@@ -19,6 +19,7 @@ from aegis.rag.embeddings import build_embedder
 from aegis.rag.retriever import Retriever
 from aegis.rag.vector_store import PgVectorStore
 from aegis.tools.mcp_client import ProductCatalogClient
+from aegis.verify import Policy, find_conflicts, load_policy
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -36,6 +37,7 @@ class Runtime:
     sessions: SessionStore
     approvals: ApprovalStore
     store: PgVectorStore | None = None
+    policy: Policy | None = None
     catalog: ProductCatalogClient | None = None
     session_store_pg: PgSessionStore | None = None
 
@@ -95,11 +97,13 @@ async def build_runtime() -> Runtime:
         logger.exception("MCP catalog unavailable — recommendations will not use the catalog")
         catalog = None
 
+    policy = load_eligibility_policy()
+
     supervisor = Supervisor(
         llm,
         {
             "faq": FAQAgent(llm, retriever=retriever),
-            "recommendation": RecommendationAgent(llm, catalog=catalog),
+            "recommendation": RecommendationAgent(llm, catalog=catalog, policy=policy),
         },
     )
     return Runtime(
@@ -108,9 +112,32 @@ async def build_runtime() -> Runtime:
         sessions=sessions,
         approvals=ApprovalStore(),
         store=store,
+        policy=policy,
         catalog=catalog,
         session_store_pg=session_store_pg,
     )
+
+
+def load_eligibility_policy() -> Policy | None:
+    """Load the policy and statically check it before it gates a single request.
+
+    A malformed policy stops startup: recommending without the gate someone configured is
+    worse than not starting. Findings (an unreachable product, a dead rule) are logged,
+    not fatal — the gate still fails closed for whatever they affect.
+    """
+    if not settings.eligibility_policy:
+        logger.warning("No eligibility policy configured — recommendations are not verified")
+        return None
+    policy = load_policy(settings.eligibility_policy)
+    findings = find_conflicts(policy)
+    for finding in findings:
+        log = logger.error if finding.severity == "error" else logger.warning
+        log("Eligibility policy %s: %s", policy.label, finding.message)
+    logger.info(
+        "Eligibility policy ready — %s, %d product(s), %d finding(s)",
+        policy.label, len(policy.products), len(findings),
+    )
+    return policy
 
 
 @asynccontextmanager
@@ -125,6 +152,7 @@ async def lifespan(app: FastAPI):
     app.state.llm = runtime.llm
     app.state.sessions = runtime.sessions
     app.state.approvals = runtime.approvals
+    app.state.policy = runtime.policy
     yield
     logger.info("Aegis shutting down")
     await runtime.aclose()
