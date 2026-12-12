@@ -114,9 +114,17 @@ until it lands.
    - **ungated baseline** — gate explicitly off, for evaluation comparisons only, never
      reachable from the public API
 
-   Trust-boundary tests land with it: missing profile, invalid profile passed to the agent
-   directly, missing or failed policy load, and a solver timeout must each end in refusal
-   under verified mode; the baseline mode must be unreachable from `/chat`.
+   Acceptance criteria — trust-boundary tests land with it. Under verified mode, each of
+   these must end in a controlled refusal (a normal response with a refusal reply and a
+   trace step naming the cause), never an unhandled HTTP 500 and never an unchecked answer:
+   - missing customer profile
+   - invalid profile passed to the agent directly
+   - policy missing, or failing to load
+   - solver timeout (`SolverUnknown`) — today uncaught, surfacing as HTTP 500
+   - evaluator / Z3 disagreement (`EngineMismatch`) — today uncaught, surfacing as HTTP
+     500; also logged as an engine defect, since it is a bug, not a policy outcome
+
+   And the ungated baseline mode must be unreachable from `/chat`.
 2. ⬜ **Structured claim verification.** The answer step emits typed claims
    (`product_id`, `intent`: recommend / mention / exclude / compare) instead of free text.
    The model never supplies eligibility or customer facts: facts come from the customer
