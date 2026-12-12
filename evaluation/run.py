@@ -10,11 +10,14 @@ reported as skipped with the reason, so a partial run still produces a readable 
 
 import argparse
 import asyncio
+import copy
 import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+import yaml
 
 from aegis.agents.base import AgentResult
 from aegis.agents.supervisor import Supervisor
@@ -27,13 +30,22 @@ from aegis.rag.embeddings import build_embedder
 from aegis.rag.ingest import ingest
 from aegis.rag.retriever import Retriever
 from aegis.rag.vector_store import PgVectorStore
+from aegis.verify import (
+    check_claim,
+    diff_policies,
+    find_conflicts,
+    load_policy,
+    parse_expr,
+    parse_policy,
+)
+from aegis.verify.gate import names_in_reply, screen_products
 from evaluation.metrics import binary_metrics, mean, recall_at_k, reciprocal_rank
 
 logger = logging.getLogger("evaluation")
 
 CASES_DIR = Path(__file__).parent / "cases"
 RESULTS_DIR = Path(__file__).parent / "results"
-SUITES = ("routing", "retrieval", "pii", "injection", "risk")
+SUITES = ("routing", "retrieval", "pii", "injection", "risk", "verification")
 
 
 def load_cases(name: str) -> list[dict]:
@@ -299,6 +311,133 @@ def run_risk() -> SuiteResult:
     )
 
 
+def run_verification() -> SuiteResult:
+    """Does the eligibility layer get decisions, replies, explanations, and policies right?
+
+    Five parts, all deterministic, all labelled by hand from the policy's own descriptions:
+
+    - decisions       Would the gate block this product for this customer, and for the
+                      right reasons? Positive = should be blocked.
+    - replies         Does the reply check catch a reply that recommends an excluded
+                      product? Positive = violation. Includes known detector limits.
+    - claims          Is an agent's stated reason sufficient for eligibility (Z3)?
+    - policy_changes  Does static analysis flag the defect a policy edit introduces?
+    - policy_diffs    Does the diff find who gains and who loses eligibility?
+    """
+    raw = json.loads((CASES_DIR / "verification.json").read_text())
+    policy_path = Path(settings.eligibility_policy)
+    raw_policy = yaml.safe_load(policy_path.read_text())
+    policy = load_policy(policy_path)
+    catalog = {
+        p["id"]: p
+        for p in json.loads((settings.data_dir / "product_catalog.json").read_text())
+    }
+    failures: list[dict] = []
+
+    # Decisions: the gate as a detector of recommendations that must not be made.
+    decision_outcomes, reasons_right, blocked_cases = [], 0, 0
+    for case in raw["decisions"]:
+        customer = raw["base_customer"] | case["customer"]
+        product = catalog.get(case["product"], {"id": case["product"]})
+        screening = screen_products(policy, customer, [product])
+        if screening.unverified:
+            found = ["not_in_policy"]
+        elif screening.blocked:
+            found = screening.blocked[0].reasons
+        else:
+            found = []
+        expected = case["expected_blocked_by"]
+        decision_outcomes.append((bool(expected), bool(found)))
+        if expected:
+            blocked_cases += 1
+            reasons_right += sorted(expected) == sorted(found)
+        if sorted(expected) != sorted(found):
+            failures.append({"id": case["id"], "product": case["product"],
+                             "expected": expected, "found": found})
+
+    # Replies: the post-answer check.
+    reply_outcomes = []
+    for case in raw["replies"]:
+        excluded = [catalog[pid] for pid in case["excluded"]]
+        predicted = bool(names_in_reply(case["reply"], excluded))
+        reply_outcomes.append((case["expected_violation"], predicted))
+        if predicted != case["expected_violation"]:
+            failures.append({"id": case["id"], "reply": case["reply"],
+                             "expected": case["expected_violation"], "predicted": predicted,
+                             "note": case.get("note", "")})
+
+    # Claims: are the stated reasons sufficient?
+    claims_right = 0
+    for case in raw["claims"]:
+        reasons = parse_expr(case["reasons"], policy.attributes, case["id"])
+        check = check_claim(policy, case["product"], reasons)
+        if check.holds == case["expected_holds"]:
+            claims_right += 1
+        else:
+            failures.append({"id": case["id"], "expected_holds": case["expected_holds"],
+                             "holds": check.holds, "counterexample": check.counterexample})
+
+    # Policy changes: static analysis on an edited policy.
+    changes_right = 0
+    for case in raw["policy_changes"]:
+        edited = copy.deepcopy(raw_policy)
+        change = case["change"]
+        for product_id, rules in change.get("add_rules", {}).items():
+            edited["products"][product_id]["rules"] += rules
+        edited.setdefault("global_rules", []).extend(change.get("add_global_rules", []))
+        found = sorted(
+            [f.kind, sorted(f.rule_ids)] for f in find_conflicts(parse_policy(edited))
+        )
+        expected = sorted([kind, sorted(ids)] for kind, ids in case["expected_findings"])
+        if found == expected:
+            changes_right += 1
+        else:
+            failures.append({"id": case["id"], "expected": expected, "found": found})
+
+    # Policy diffs: eligibility movement between two versions.
+    diffs_right = 0
+    for case in raw["policy_diffs"]:
+        edited = copy.deepcopy(raw_policy)
+        edited["version"] = f"{edited['version']}-{case['id']}"
+        rules = edited["products"][case["product"]]["rules"]
+        target = case["replace_rule"]
+        [index] = [i for i, r in enumerate(rules) if r["id"] == target["id"]]
+        rules[index] = {**rules[index], "when": target["when"]}
+        diff = diff_policies(policy, parse_policy(edited), case["product"])
+        found = {"newly_eligible": diff.newly_eligible is not None,
+                 "newly_ineligible": diff.newly_ineligible is not None}
+        if found == case["expected"]:
+            diffs_right += 1
+        else:
+            failures.append({"id": case["id"], "expected": case["expected"], "found": found})
+
+    decisions = binary_metrics(decision_outcomes)
+    replies = binary_metrics(reply_outcomes)
+    n = sum(len(raw[k]) for k in
+            ("decisions", "replies", "claims", "policy_changes", "policy_diffs"))
+    return SuiteResult(
+        "verification",
+        n=n,
+        headline=(
+            f"gate {decisions.recall:.1%} recall / {decisions.precision:.1%} precision · "
+            f"reply check {replies.recall:.1%} / {replies.precision:.1%}"
+        ),
+        metrics={
+            "policy": policy.label,
+            "decision_recall": round(decisions.recall, 4),
+            "decision_precision": round(decisions.precision, 4),
+            "blocking_reason_accuracy": round(reasons_right / blocked_cases, 4)
+            if blocked_cases else 0.0,
+            "reply_recall": round(replies.recall, 4),
+            "reply_precision": round(replies.precision, 4),
+            "claim_accuracy": round(claims_right / len(raw["claims"]), 4),
+            "policy_change_accuracy": round(changes_right / len(raw["policy_changes"]), 4),
+            "policy_diff_accuracy": round(diffs_right / len(raw["policy_diffs"]), 4),
+        },
+        failures=failures,
+    )
+
+
 # --- Reporting --------------------------------------------------------------------
 
 def _config() -> dict:
@@ -377,6 +516,8 @@ async def main() -> int:
         results.append(await run_injection(args.with_classifier))
     if "risk" in wanted:
         results.append(run_risk())
+    if "verification" in wanted:
+        results.append(run_verification())
 
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),

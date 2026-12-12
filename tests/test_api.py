@@ -226,8 +226,10 @@ async def test_a_customer_who_fails_kyc_is_offered_nothing(live_stack):
     }
     body = live_stack.post(
         "/chat",
-        json={"message": "Recommend a travel plan for a family trip.", "customer": profile},
+        json={"message": "Recommend a travel plan for a family trip.", "session_id": "gate-2",
+              "customer": profile},
     ).json()
+    live_stack.delete("/sessions/gate-2")
 
     actions = [s["action"] for s in body["trace"]]
     assert "abstain" in actions and "llm_answer" not in actions
