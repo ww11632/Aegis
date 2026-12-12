@@ -38,6 +38,7 @@ from aegis.harness.cost import Budget, BudgetExceeded, CostMeter, measure, use_m
 from aegis.harness.permissions import ApprovalStore, PendingApproval
 from aegis.memory.session import SessionStore, Turn
 from aegis.tools.mcp_client import MCPToolError
+from aegis.verify import PolicyError
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,15 @@ async def chat(req: ChatRequest, request: Request):
     meter = CostMeter(budget=Budget.from_settings())
     sessions = get_sessions(request)
 
+    # A malformed profile is the caller's error. Rejecting it here, before any model call,
+    # keeps the agent from quietly answering without the eligibility check it asked for.
+    policy = getattr(request.app.state, "policy", None)
+    if req.customer is not None and policy is not None:
+        try:
+            policy.validate_customer(req.customer)
+        except PolicyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
     with use_meter(meter):
         with measure() as screening:
             guarded_in = await check_input_async(
@@ -152,6 +162,7 @@ async def chat(req: ChatRequest, request: Request):
             state=await sessions.load_state(req.session_id),
             meter=meter,
             approvals=get_approvals(request),
+            customer=req.customer,
         )
 
         supervisor = get_supervisor(request)

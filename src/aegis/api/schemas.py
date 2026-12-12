@@ -12,6 +12,14 @@ class ChatRequest(BaseModel):
     session_id: str = Field(
         default="default", description="Session identifier for conversation context"
     )
+    customer: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Synthetic customer profile, typed per the eligibility policy's attributes. "
+            "Demo only: in production this comes from an authenticated CRM lookup, never "
+            "from the chat client."
+        ),
+    )
 
 
 class GuardrailFlag(BaseModel):

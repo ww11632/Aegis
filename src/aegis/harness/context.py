@@ -30,6 +30,9 @@ class AgentContext:
     permissions: PermissionSet = field(default_factory=PermissionSet.default)
     meter: CostMeter = field(default_factory=lambda: CostMeter(budget=Budget.from_settings()))
     approvals: ApprovalStore | None = None
+    # The customer the request is about, as typed attributes for the eligibility policy.
+    # Request-scoped only: never written to session memory, logs, or the trace.
+    customer: dict[str, Any] | None = None
     max_steps: int = 0
     # Set when untrusted content had to be neutralised during this request.
     tainted: bool = False

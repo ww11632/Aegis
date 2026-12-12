@@ -80,7 +80,11 @@ and eleven cents?" is answerable from the response itself.
 - ✅ Permission tiers (read / local write / execute / external) with a human approval path
 - ✅ Per-request budget and per-step cost accounting — tokens, latency, and dollars in the trace
 - ✅ Session memory in PostgreSQL: multi-turn context, task state, and a deletion path
-- ✅ 138 automated tests, including live PostgreSQL/pgvector and a live MCP subprocess
+- ✅ Eligibility gate: a declarative, versioned policy checked by a Python evaluator and the
+  Z3 SMT solver; ineligible products never reach the answer, and the reply is re-checked
+- ✅ Policy analysis with Z3: unreachable products (unsat cores), dead and redundant rules,
+  counterexamples to an agent's stated reasons, and eligibility diffs between versions
+- ✅ 184 automated tests, including live PostgreSQL/pgvector and a live MCP subprocess
 - ✅ Quantitative evaluation harness over 116 cases, with committed results
 
 ## Roadmap

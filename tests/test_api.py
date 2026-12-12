@@ -54,9 +54,11 @@ async def test_product_request_goes_through_the_mcp_catalog(live_stack):
     assert body["agent_used"] == "recommendation"
     actions = [s["action"] for s in body["trace"]]
     assert actions == [
-        "screen", "route", "plan_step", "mcp_tool_result", "plan_step", "llm_answer", "disclose",
+        "screen", "route", "plan_step", "mcp_tool_result", "plan_step",
+        "verify_skipped", "llm_answer", "disclose",
     ]
     assert "prod-" in body["trace"][3]["detail"]
+    assert "no customer profile" in body["trace"][5]["detail"]
     assert "disclosure" in [f["type"] for f in body["guardrail_flags"]]
     assert body["stop_reason"] == "answered"
 
@@ -192,3 +194,53 @@ async def test_an_approval_cannot_be_used_twice(live_stack):
 
 async def test_an_unknown_approval_is_a_404(live_stack):
     assert live_stack.post("/approvals/nope", json={"decision": "approve"}).status_code == 404
+
+
+async def test_recommendations_are_gated_by_the_customer_profile(live_stack):
+    profile = {
+        "age": 40, "annual_income": 70_000, "claims_last_3y": 0, "risk_score": 20,
+        "owns_home": True, "owns_vehicle": True, "kyc_verified": True,
+        "sanctions_hit": False, "segment": "retail", "residency": "domestic",
+    }
+    resp = live_stack.post(
+        "/chat",
+        json={"message": "Recommend a travel plan for a family trip.", "session_id": "gate-1",
+              "customer": profile},
+    )
+
+    body = resp.json()
+    steps = {s["action"]: s["detail"] for s in body["trace"]}
+    assert "policy aegis-insurance-eligibility@1.0" in steps["verify_eligibility"]
+    assert "verify_reply" in steps
+    # The profile is request-scoped: nothing of it reaches session memory.
+    state = live_stack.get("/sessions/gate-1").json()["state"]
+    assert "customer" not in state and "70000" not in str(state)
+    live_stack.delete("/sessions/gate-1")
+
+
+async def test_a_customer_who_fails_kyc_is_offered_nothing(live_stack):
+    profile = {
+        "age": 40, "annual_income": 70_000, "claims_last_3y": 0, "risk_score": 20,
+        "owns_home": True, "owns_vehicle": True, "kyc_verified": False,
+        "sanctions_hit": False, "segment": "retail", "residency": "domestic",
+    }
+    body = live_stack.post(
+        "/chat",
+        json={"message": "Recommend a travel plan for a family trip.", "customer": profile},
+    ).json()
+
+    actions = [s["action"] for s in body["trace"]]
+    assert "abstain" in actions and "llm_answer" not in actions
+    assert "kyc_complete" in next(
+        s["detail"] for s in body["trace"] if s["action"] == "verify_eligibility"
+    )
+    assert "none of them are available to you" in body["reply"]
+
+
+async def test_a_malformed_profile_is_rejected_before_any_model_call(live_stack):
+    resp = live_stack.post(
+        "/chat", json={"message": "Recommend travel cover.", "customer": {"age": 40}}
+    )
+
+    assert resp.status_code == 422
+    assert "missing attributes" in resp.json()["detail"]
